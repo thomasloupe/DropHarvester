@@ -32,6 +32,8 @@ so it earns drops on near-zero bandwidth. Modern UI with a number of extra featu
 - **Prioritize by availability** (opt-in) - a tiebreaker that grabs scarce-stream drops first when campaigns are otherwise tied. Never overrides your priority list.
 - **Priority-only mode** - ignore everything not on the priority list.
 - **Harvest unlinked games** (opt-in per game) - attempt games your account isn't linked to, always at lowest priority.
+- **Badge & emote campaigns** (opt-in) - harvests Twitch badge and emote rewards without an account link, skipping that campaign's game-item drops.
+- **Locked drops** - a drop that unlocks only after other drops (a chain step, or a "collect them all" final reward) waits until those are earned.
 - **Per-game de-duplication** - skip any drop whose reward you already own.
 
 ### Channels
@@ -103,6 +105,8 @@ Top level:
 - `Override` - the manual "Harvest" override state: whether one is `Active`, its
   `CampaignId` / `Campaign` name, and whether it's `DropOnly`
 - `LastClaimSweepUtc` - when the all-campaign claim safety-net last ran
+- `BadgeProbe` - from the last discovery: how many unlinked campaigns were `Checked` for
+  badge/emote rewards and how many were `Kept` because they grant one
 - `Settings` - the harvesting-relevant settings (ending-soonest, availability-priority,
   priority-only, impossible drops, badges/emotes, and the priority / excluded /
   de-dupe / harvest-unlinked lists)
@@ -121,12 +125,17 @@ isn't being harvested:
 - `Id`, `Name`, `Game`, `StartsAt`, `EndsAt`, `Linked`, `AllowedChannels`
 - `LiveStreamers` - live drops-enabled streamer count for this campaign's game
 - `Eligible` - passes the link/badge eligibility check
+- `BadgeOnly` - unlinked and not on the harvest-unlinked list, so only its badge/emote
+  drops are targeted
 - `BlockReason` - `null` if harvestable now, otherwise the human reason it's passed
   over (not linked, already claimed this campaign, reward already owned, no time
   left, given up, etc.)
 - `FinishedForHarvesting` - every drop is claimed/complete
 - `Drops[]` - each drop with:
-  - `Name`, `RequiredMinutes`, `CurrentMinutes`, `IsClaimed`, `IsComplete`
+  - `Id`, `Name`, `RequiredMinutes`, `CurrentMinutes`, `IsClaimed`, `IsComplete`
+  - `BadgeOrEmote` - the drop grants a badge or emote
+  - `Preconditions` - ids of drops that must be earned first, and `Locked` - one of them
+    isn't earned yet, so the drop isn't targeted
   - `RequiresSubscription`, `RequiredSubs`, `CurrentSubs`, `SubRequirementMet` - the sub
     gate and whether you meet it
   - `ClaimedThisCampaign` - the claim-history verdict for this campaign

@@ -190,7 +190,8 @@ public sealed class DebugServer : IDebugServer
     }
 
     /// <summary>Handles /dashboard: the raw dashboard summary of EVERY campaign (Status + Linked), which is
-    /// what the harvester filters on to decide which campaigns it will even consider (Active + Linked).</summary>
+    /// what the harvester filters on to decide which campaigns it will even consider (Active, and Linked,
+    /// on the harvest-unlinked list, or granting a badge/emote with that setting on).</summary>
     /// <param name="ct">Cancels the dashboard fetch.</param>
     /// <returns>All campaign summaries with their status and link state.</returns>
     async Task<object> DashboardAsync(CancellationToken ct)
@@ -199,7 +200,7 @@ public sealed class DebugServer : IDebugServer
         return new
         {
             Count = sums.Count,
-            HarvesterConsiders = "Status == Active AND (Linked OR game on 'Harvest unlinked games')",
+            HarvesterConsiders = "Status == Active AND (Linked OR game on 'Harvest unlinked games' OR (badges & emotes on AND it grants a badge/emote))",
             Campaigns = sums
                 .OrderBy(s => s.Game.Name).ThenBy(s => s.Name)
                 .Select(s => new { s.Id, Game = s.Game.Name, s.Name, Status = s.Status.ToString(), s.Linked, s.StartsAt, s.EndsAt })

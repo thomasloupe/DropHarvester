@@ -1541,6 +1541,11 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
             return "benched after no progress (retrying shortly)";
         if (!Settings.HarvestImpossibleDrops && pending.All(d => !CanFinishInTime(c, d)))
             return "not enough time left to finish before it ends (turn on 'Harvest impossible drops' to try anyway)";
+        if (BadgeOnlyAccess(c) && pending.All(d => !d.IsBadgeOrEmoteReward || !d.SubRequirementMet))
+            return "only game-item or sub drops left and the account isn't linked";
+        if (pending.Any(d => IsLockedByPrecondition(c, d))
+            && pending.All(d => IsLockedByPrecondition(c, d) || !d.SubRequirementMet))
+            return "remaining drops unlock only after other drops are earned";
         return "nothing left to harvest";
     }
 
@@ -1553,23 +1558,50 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
         => Settings.DedupeGames.Contains(c.Game.Name, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The first drop worth harvesting in a campaign: unclaimed, unfinished, not one we've given
-    /// up on this session, finishable in time, and - only for games on the de-dupe list - not already
-    /// owned. "Claimed/complete" comes from Twitch's authoritative per-drop <c>self</c> data
-    /// (isClaimed / currentMinutesWatched) - NOT from matching reward ids in the claim history, which
-    /// are reused across campaigns and wrongly marked still-earnable drops as done.</summary>
+    /// up on this session, finishable in time, unlocked (its precondition drops are done), a badge/emote
+    /// when the campaign is harvested only for those (see <see cref="BadgeOnlyAccess"/>), and - only for
+    /// games on the de-dupe list - not already owned. "Claimed/complete" comes from Twitch's authoritative
+    /// per-drop <c>self</c> data (isClaimed / currentMinutesWatched) - NOT from matching reward ids in the
+    /// claim history, which are reused across campaigns and wrongly marked still-earnable drops as done.</summary>
     /// <param name="c">The campaign to search.</param>
     TimedDrop? FirstHarvestableDrop(DropsCampaign c)
     {
         var dedupe = DedupeEnabledFor(c);
+        var badgeOnly = BadgeOnlyAccess(c);
         return c.Drops.OrderBy(d => d.RequiredMinutes)
                       .FirstOrDefault(d => !d.IsClaimed && !d.IsComplete
                                            && !WeClaimedDrop(d)                   // this exact tier is in our ledger
                                            && !IsClaimedThisCampaign(d)          // claimed this run (self can lag)
                                            && (!dedupe || !IsAlreadyOwned(d))     // opt-in: skip owned rewards
                                            && d.SubRequirementMet                 // skip sub-gated drops we don't hold the subs for
+                                           && (!badgeOnly || d.IsBadgeOrEmoteReward) // unlinked: only Twitch-side rewards arrive
+                                           && !IsLockedByPrecondition(c, d)       // Twitch credits it only after its preconditions
                                            && !IsSkipped(d.Id)
                                            && (Settings.HarvestImpossibleDrops || CanFinishInTime(c, d)));
     }
+
+    /// <summary>Whether a drop counts as earned: claimed or watched out per Twitch, or claimed this
+    /// campaign per the claim history or the per-tier ledger.</summary>
+    /// <param name="d">The drop to test.</param>
+    bool IsDropDone(TimedDrop d) => d.IsClaimed || d.IsComplete || WeClaimedDrop(d) || IsClaimedThisCampaign(d);
+
+    /// <summary>Whether a drop is still locked: one of its precondition drops in the same campaign isn't
+    /// earned yet (a "collect all rewards" final drop, or a later link in a chain), so watching can't
+    /// credit it now. Precondition ids not found in the campaign don't lock it, and neither does a
+    /// precondition benched for making no progress - its per-drop data may lag behind a real claim, so
+    /// the drops after it are tried rather than stranded.</summary>
+    /// <param name="c">The campaign that owns the drop.</param>
+    /// <param name="d">The drop to test.</param>
+    bool IsLockedByPrecondition(DropsCampaign c, TimedDrop d)
+        => d.PreconditionDropIds.Count > 0
+           && d.PreconditionDropIds.Any(pid => c.Drops.FirstOrDefault(x => string.Equals(x.Id, pid, StringComparison.OrdinalIgnoreCase)) is { } p
+                                               && !IsDropDone(p) && !IsSkipped(p.Id));
+
+    /// <summary>Whether the campaign is harvested only for its badge/emote rewards: its game isn't linked
+    /// and isn't on the "harvest unlinked" list, so its game-item drops couldn't reach the account.</summary>
+    /// <param name="c">The campaign to test.</param>
+    bool BadgeOnlyAccess(DropsCampaign c)
+        => !c.Linked && !Settings.HarvestUnlinkedGames.Contains(c.Game.Name, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Whether the remaining watch-time for a drop fits before its campaign ends.</summary>
     /// <param name="c">The campaign that owns the drop (for its end time).</param>
@@ -2493,7 +2525,10 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
                 foreach (var c in campaigns)
                     Campaigns.Add(c);
             });
-            Log($"Discovered {campaigns.Count} active campaign(s).");
+            var (probed, kept) = _inventory.LastBadgeProbe;
+            Log(probed > 0
+                ? $"Discovered {campaigns.Count} active campaign(s), {kept} of them unlinked badge/emote campaign(s) ({probed} unlinked checked)."
+                : $"Discovered {campaigns.Count} active campaign(s).");
             AnnounceNewDrops(campaigns);
         }
         catch (GqlAuthException)
@@ -2645,6 +2680,8 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
                 Campaign = _campaigns.FirstOrDefault(c => string.Equals(c.Id, _forcedCampaignId, StringComparison.OrdinalIgnoreCase))?.Name,
             },
             LastClaimSweepUtc = _lastClaimSweep,
+            // last discovery: unlinked campaigns checked for badge/emote rewards, and how many grant one
+            BadgeProbe = new { Checked = _inventory.LastBadgeProbe.probed, Kept = _inventory.LastBadgeProbe.kept },
             Settings = new
             {
                 Settings.EndingSoonest, Settings.AvailabilityPriority, Settings.PriorityOnly,
@@ -2670,12 +2707,16 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
                 c.AllowedChannels,
                 LiveStreamers = _liveCountByGame.TryGetValue(c.Game.Id, out var lc) ? lc : (int?)null,
                 Eligible = IsEligible(c),
+                BadgeOnly = BadgeOnlyAccess(c), // unlinked: only badge/emote drops are targeted
                 BlockReason = HarvestBlockReason(c),
                 FinishedForHarvesting = IsCampaignFinishedForHarvesting(c),
                 Drops = c.Drops.OrderBy(d => d.RequiredMinutes).Select(d => new
                 {
-                    d.Name, d.RequiredMinutes, d.CurrentMinutes, d.IsClaimed, d.IsComplete,
+                    d.Id, d.Name, d.RequiredMinutes, d.CurrentMinutes, d.IsClaimed, d.IsComplete,
                     d.RequiredSubs, d.CurrentSubs, d.RequiresSubscription, d.SubRequirementMet,
+                    BadgeOrEmote = d.IsBadgeOrEmoteReward,
+                    Preconditions = d.PreconditionDropIds,
+                    Locked = IsLockedByPrecondition(c, d), // a precondition drop isn't earned yet
                     ClaimedThisCampaign = IsClaimedThisCampaign(d),
                     LedgerClaimed = WeClaimedDrop(d), // per-tier ledger (survives self lag)
                     GivenUp = IsSkipped(d.Id),
@@ -2715,8 +2756,11 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
                     BlockReason = HarvestBlockReason(c),
                     Drops = c.Drops.OrderBy(d => d.RequiredMinutes).Select(d => new
                     {
-                        d.Name, d.RequiredMinutes, d.CurrentMinutes, d.IsClaimed, d.IsComplete,
+                        d.Id, d.Name, d.RequiredMinutes, d.CurrentMinutes, d.IsClaimed, d.IsComplete,
                         d.RequiredSubs, d.CurrentSubs, d.SubRequirementMet,
+                        BadgeOrEmote = d.IsBadgeOrEmoteReward,
+                        Preconditions = d.PreconditionDropIds,
+                        Locked = IsLockedByPrecondition(c, d),
                         LedgerClaimed = WeClaimedDrop(d),
                         ClaimedThisCampaign = IsClaimedThisCampaign(d),
                     }).ToList(),

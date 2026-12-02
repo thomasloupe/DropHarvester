@@ -24,12 +24,17 @@ public interface IInventoryService
     /// <param name="ct">Cancellation token.</param>
     Task<DropsCampaign?> FetchCampaignDetailsAsync(string campaignId, CancellationToken ct = default);
 
-    /// <summary>Active campaigns worth harvesting (with drops + synced progress): linked ones, plus
-    /// unlinked ones whose game is in <paramref name="alsoUnlinkedGames"/> (opt-in).</summary>
-    /// <param name="includeBadgesEmotes">Whether badge/emote reward campaigns are included.</param>
+    /// <summary>Active campaigns worth harvesting (with drops + synced progress): linked ones, unlinked ones
+    /// whose game is in <paramref name="alsoUnlinkedGames"/> (opt-in), and, when
+    /// <paramref name="includeBadgesEmotes"/> is on, unlinked ones that grant a badge or emote.</summary>
+    /// <param name="includeBadgesEmotes">Whether unlinked campaigns granting a badge or emote are included.</param>
     /// <param name="alsoUnlinkedGames">Game names whose unlinked campaigns to also include.</param>
     /// <param name="ct">Cancellation token.</param>
     Task<IReadOnlyList<DropsCampaign>> FetchCampaignsAsync(bool includeBadgesEmotes, IReadOnlyCollection<string> alsoUnlinkedGames, CancellationToken ct = default);
+
+    /// <summary>Unlinked campaigns probed for badge/emote rewards on the last
+    /// <see cref="FetchCampaignsAsync"/>, and how many of them grant one (kept).</summary>
+    (int probed, int kept) LastBadgeProbe { get; }
 
     /// <summary>Everything for the Inventory tab: all campaigns; drops fetched for linked ones.</summary>
     /// <param name="progress">Reports (done, total) as campaign details are fetched.</param>
@@ -80,6 +85,14 @@ public sealed class InventoryService : IInventoryService
     readonly IGqlClient _gql;
     readonly ITwitchAuth _auth;
 
+    // Campaign id -> whether it grants a badge or emote, learned from its details. Reward types are fixed for
+    // a campaign's life, so an unlinked campaign is fetched once to learn this and again only if it grants one.
+    readonly Dictionary<string, bool> _grantsBadgeOrEmote = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Unlinked campaigns probed for badge/emote rewards on the last
+    /// <see cref="FetchCampaignsAsync"/>, and how many of them grant one (kept).</summary>
+    public (int probed, int kept) LastBadgeProbe { get; private set; }
+
     /// <summary>Creates the service over a GQL client and Twitch auth.</summary>
     /// <param name="gql">Client used to run persisted GQL operations.</param>
     /// <param name="auth">Twitch auth state (supplies the current user id).</param>
@@ -122,22 +135,57 @@ public sealed class InventoryService : IInventoryService
         return list;
     }
 
-    /// <summary>Fetches, with synced progress, the active campaigns worth harvesting: linked ones plus opted-in unlinked games.</summary>
-    /// <param name="includeBadgesEmotes">Whether badge/emote reward campaigns are included.</param>
+    /// <summary>Fetches, with synced progress, the active campaigns worth harvesting: linked ones, opted-in
+    /// unlinked games, and (when <paramref name="includeBadgesEmotes"/> is on) unlinked campaigns that grant
+    /// a badge or emote. Badge/emote rewards are Twitch-side and need no account link; the dashboard doesn't
+    /// list reward types, so each unlinked campaign's details are fetched once to learn whether it grants one,
+    /// and campaigns known to grant neither aren't fetched again.</summary>
+    /// <param name="includeBadgesEmotes">Whether unlinked campaigns granting a badge or emote are included.</param>
     /// <param name="alsoUnlinkedGames">Game names whose unlinked campaigns to also include.</param>
     /// <param name="ct">Cancellation token.</param>
     public async Task<IReadOnlyList<DropsCampaign>> FetchCampaignsAsync(bool includeBadgesEmotes, IReadOnlyCollection<string> alsoUnlinkedGames, CancellationToken ct = default)
     {
         var summaries = await FetchDashboardAsync(ct).ConfigureAwait(false);
         var unlinked = new HashSet<string>(alsoUnlinkedGames, StringComparer.OrdinalIgnoreCase);
+        var active = summaries.Where(s => s.Status == CampaignStatus.Active).ToList();
 
-        // fetching details for every unlinked campaign would be huge, so only opted-in games are included
-        var targets = summaries
-            .Where(s => s.Status == CampaignStatus.Active
-                        && (s.Linked || unlinked.Contains(s.Game.Name)))
-            .ToList();
+        var targets = active.Where(s => s.Linked || unlinked.Contains(s.Game.Name)).Select(s => s.Id).ToList();
 
-        var campaigns = await FetchDetailsBoundedAsync(targets.Select(t => t.Id), null, ct).ConfigureAwait(false);
+        HashSet<string> probe;
+        lock (_grantsBadgeOrEmote)
+        {
+            // forget campaigns that are no longer active so the map stays bounded
+            var activeIds = active.Select(s => s.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var gone in _grantsBadgeOrEmote.Keys.Where(id => !activeIds.Contains(id)).ToList())
+                _grantsBadgeOrEmote.Remove(gone);
+
+            probe = includeBadgesEmotes
+                ? active.Where(s => !s.Linked && !unlinked.Contains(s.Game.Name)
+                                    && (!_grantsBadgeOrEmote.TryGetValue(s.Id, out var grants) || grants))
+                        .Select(s => s.Id)
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        var fetched = await FetchDetailsBoundedAsync(targets.Concat(probe), null, ct).ConfigureAwait(false);
+
+        var campaigns = new List<DropsCampaign>(fetched.Count);
+        var kept = 0;
+        foreach (var c in fetched)
+        {
+            if (probe.Contains(c.Id))
+            {
+                // only remember a definite answer: a campaign returned with no drops is asked again next time
+                if (c.Drops.Count > 0)
+                    lock (_grantsBadgeOrEmote) _grantsBadgeOrEmote[c.Id] = c.HasBadgeOrEmote;
+                if (!c.HasBadgeOrEmote)
+                    continue;
+                kept++;
+            }
+            campaigns.Add(c);
+        }
+        LastBadgeProbe = (probe.Count, kept);
+
         await SyncInventoryAsync(campaigns, ct).ConfigureAwait(false);
         return campaigns;
     }

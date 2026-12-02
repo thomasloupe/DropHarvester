@@ -1,5 +1,9 @@
 [
   {
+    "version": "1.27.0",
+    "notes": "FIX - Badge and emote campaigns harvest without an account link\nFIX - Drops that unlock after other drops wait until those are earned"
+  },
+  {
     "version": "1.26.0",
     "notes": "NEW - Search the Inventory by game name"
   },
