@@ -405,7 +405,8 @@ public partial class CampaignsViewModel : ObservableViewModel
     /// <summary>The drop was claimed in THIS campaign: its reward was awarded within this campaign's
     /// window, and this is the only granting campaign whose window contains the claim time (so a reward
     /// shared with a concurrent campaign stays ambiguous, and one owned only from a past run - awarded
-    /// before this started - is not counted).</summary>
+    /// before this started - is not counted). A badge or emote is owned once per account, so for those
+    /// an award within the window is enough even when overlapping campaigns grant it.</summary>
     /// <param name="c">the campaign the drop belongs to.</param>
     /// <param name="d">the drop whose claim attribution is being tested.</param>
     bool ClaimedThisRun(DropsCampaign c, TimedDrop d)
@@ -423,7 +424,8 @@ public partial class CampaignsViewModel : ObservableViewModel
                 return false;
             if (t < c.StartsAt || t > c.EndsAt.AddHours(24))
                 return false;
-            return !_benefitWindows.TryGetValue(b.MatchKey, out var windows)
+            return b.IsBadgeOrEmote
+                || !_benefitWindows.TryGetValue(b.MatchKey, out var windows)
                 || windows.Count(w => t >= w.start && t <= w.end.AddHours(24)) <= 1;
         });
 

@@ -265,7 +265,7 @@ internal sealed class HlsWatcher
 
     /// <summary>Start a playback session for the channel: get a playback access token as the logged-in
     /// user, ask usher for the stream's variants, and pick the lowest-bandwidth video one. (Usher's variant
-    /// order isn't by quality, so taking the last line - as some miners do - can land on 720p60.)</summary>
+    /// order isn't by quality, so taking the last line can land on 720p60.)</summary>
     /// <param name="login">Channel login.</param>
     /// <param name="ct">Token to cancel the requests.</param>
     /// <returns>The resolved media playlist and token facts, or the reason none could be resolved.</returns>

@@ -1,5 +1,9 @@
 [
   {
+    "version": "1.27.1",
+    "notes": "FIX - A badge or emote granted by two overlapping campaigns no longer re-harvests after you earn it"
+  },
+  {
     "version": "1.27.0",
     "notes": "FIX - Badge and emote campaigns harvest without an account link\nFIX - Drops that unlock after other drops wait until those are earned"
   },

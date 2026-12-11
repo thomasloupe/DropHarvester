@@ -823,7 +823,7 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
                     // essential: a tier that HAS real progress (a Marbles 8h/10h coin tier at 361/480) shares
                     // that reward too, but it's genuinely still being earned - marking it claimed off a
                     // sibling tier's claim would strand it forever.
-                    if (drop.RealCurrentMinutes == 0 && drop.Benefits.Any(b => ClaimBelongsTo(b.MatchKey, campaign)))
+                    if (drop.RealCurrentMinutes == 0 && drop.Benefits.Any(b => ClaimBelongsTo(b, campaign)))
                     {
                         RecordDropClaimed(drop, DateTimeOffset.UtcNow);
                         Log($"'{drop.RewardName}' [{campaign.Game.Name}] never progressed and its reward is already in your history for this campaign - marking it claimed so it isn't retried.", HarvesterLogLevel.Warn);
@@ -1224,6 +1224,13 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
                     // Record it permanently NOW, before Twitch's flaky per-drop progress resets to 0 and
                     // makes it look un-earned again - otherwise it would re-harvest every rediscovery.
                     RecordDropClaimed(d, now);
+                    // Also record the reward itself, so an overlapping campaign granting the same badge or
+                    // emote reads as earned right away instead of after the next claim-history refresh.
+                    foreach (var b in d.Benefits.Where(b => b.IsBadgeOrEmote))
+                    {
+                        _claimedBenefits.TryAdd(b.MatchKey, now);
+                        _ledger.Record(b.MatchKey, now);
+                    }
                     Log($"Earned {d.RewardTypeLabel.ToLowerInvariant()} '{d.RewardName}' [{c.Game.Name}] by watching its {d.RequiredMinutes} min - marking it done so it isn't harvested again.");
                 }
             }
@@ -1235,7 +1242,7 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
     /// them - it commonly never flips claimed and can reset the minutes to 0 after granting, and the reward
     /// frequently never appears in <c>gameEventDrops</c>. So "watched to the required minutes" is the ONLY
     /// dependable earn signal for these; we treat it as done ourselves and persist it, instead of grinding
-    /// the same badge forever the way an upstream miner that trusts Twitch's flags does.</summary>
+    /// the same badge forever by trusting Twitch's flags.</summary>
     /// <param name="d">The drop to test.</param>
     static bool IsEarnedBadgeOrEmote(TimedDrop d)
         => d.IsBadgeOrEmoteReward
@@ -1631,12 +1638,13 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
     /// but claimed days ago" case). Inferred from the claim history: the reward was awarded within THIS
     /// campaign's window, and this is the ONLY campaign granting that reward whose window contains the
     /// claim time. A reward shared with a concurrent campaign (World of Tanks) is ambiguous -> stays
-    /// harvestable; a reward owned only from a past run was awarded before this campaign started -> also
-    /// stays harvestable.</summary>
+    /// harvestable, except a badge or emote, which the account owns once (see <see cref="ClaimBelongsTo"/>);
+    /// a reward owned only from a past run was awarded before this campaign started -> also stays
+    /// harvestable.</summary>
     /// <param name="drop">The drop to test.</param>
     bool IsClaimedThisCampaign(TimedDrop drop)
         => drop.Campaign is { } c
-           && drop.Benefits.Any(b => ClaimBelongsTo(b.MatchKey, c)
+           && drop.Benefits.Any(b => ClaimBelongsTo(b, c)
                                      && (RewardIsUniqueInCampaign(b.MatchKey, c) || RewardSelfUntracked(c, b.MatchKey)));
 
     /// <summary>Every drop in the campaign granting <paramref name="matchKey"/> shows NO per-drop self
@@ -1697,19 +1705,22 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
         _bus.Publish(new CampaignCompletedEvent(campaign));
     }
 
-    /// <summary>True when the claim of reward <paramref name="benefitId"/> can be attributed to campaign
+    /// <summary>True when the claim of reward <paramref name="benefit"/> can be attributed to campaign
     /// <paramref name="c"/>: awarded within c's window, and c is the only granting campaign whose window
-    /// contains that time.</summary>
-    /// <param name="benefitId">The reward's match key.</param>
+    /// contains that time. A badge or emote is owned once per account, so for those the award only has to
+    /// fall within c's window: whichever overlapping campaign granted it, c has nothing left to give.</summary>
+    /// <param name="benefit">The reward to attribute.</param>
     /// <param name="c">The candidate granting campaign.</param>
-    bool ClaimBelongsTo(string benefitId, DropsCampaign c)
+    bool ClaimBelongsTo(Benefit benefit, DropsCampaign c)
     {
-        if (!_claimedBenefits.TryGetValue(benefitId, out var awarded) || awarded is not { } t)
+        if (!_claimedBenefits.TryGetValue(benefit.MatchKey, out var awarded) || awarded is not { } t)
             return false;
         var end = c.EndsAt.AddHours(24); // drops stay claimable ~24h after a campaign ends
         if (t < c.StartsAt || t > end)
             return false;
-        if (!_benefitWindows.TryGetValue(benefitId, out var windows))
+        if (benefit.IsBadgeOrEmote)
+            return true;
+        if (!_benefitWindows.TryGetValue(benefit.MatchKey, out var windows))
             return true; // no other campaign grants it -> unambiguous
         return windows.Count(w => t >= w.start && t <= w.end.AddHours(24)) <= 1;
     }
@@ -2725,7 +2736,7 @@ public sealed class HarvesterOrchestrator : IHarvesterOrchestrator
                         b.Id, b.MatchKey, b.Name,
                         ClaimedAt = _claimedBenefits.TryGetValue(b.MatchKey, out var t) ? t : null,
                         GrantedByCampaigns = _benefitWindows.TryGetValue(b.MatchKey, out var w) ? w.Count : 0,
-                        AttributedHere = ClaimBelongsTo(b.MatchKey, c),
+                        AttributedHere = ClaimBelongsTo(b, c),
                     }).ToList(),
                 }).ToList(),
             }).ToList(),
